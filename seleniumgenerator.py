@@ -16,10 +16,12 @@ from selenium.webdriver.chrome.options import Options
 from selenium.webdriver.common.by import By
 from selenium.webdriver.support.ui import WebDriverWait
 from selenium.webdriver.support import expected_conditions as EC
+from selenium.webdriver.common.action_chains import ActionChains
 from selenium.common.exceptions import TimeoutException, WebDriverException
 import subprocess
 import sys
 import os
+import re
 from datetime import datetime
 
 class SeleniumRecorder:
@@ -226,7 +228,7 @@ Note: Make sure you have ChromeDriver installed and in your PATH
         if self.driver:
             try:
                 self.driver.quit()
-            except:
+            except Exception:
                 pass
             self.driver = None
         
@@ -256,7 +258,7 @@ Note: Make sure you have ChromeDriver installed and in your PATH
         
         # Re-inject JavaScript monitoring when recording starts
         if self.driver:
-            self.inject_keyboard_monitor()
+            self.inject_interaction_monitor()
         
         # Start monitoring thread
         self.monitoring_thread = threading.Thread(target=self.monitor_interactions, daemon=True)
@@ -268,129 +270,150 @@ Note: Make sure you have ChromeDriver installed and in your PATH
         self.record_btn.config(text="🔴 Start Recording", style="")
         self.update_status(f"Recording stopped. Captured {len(self.actions)} actions.")
     
-    def inject_keyboard_monitor(self):
-        """Inject JavaScript to monitor keyboard events"""
+    def inject_interaction_monitor(self):
+        """Inject JavaScript to monitor all user interactions"""
         try:
             js_code = """
-            // Remove existing listeners to avoid duplicates
-            if (window.seleniumRecorderInitialized) {
-                return;
-            }
+            if (window.seleniumRecorderInitialized) return;
             window.seleniumRecorderInitialized = true;
-            
-            // Create a global object to store events
+
             window.seleniumRecorderEvents = [];
             window.seleniumInputTracking = new Map();
-            
-            // Function to get element selector
-            function getElementSelector(element) {
-                if (element.id) return '#' + element.id;
-                if (element.name) return '[name="' + element.name + '"]';
-                if (element.className) {
-                    const classes = element.className.trim().split(/\\s+/);
-                    if (classes.length > 0) return '.' + classes[0];
+
+            function getElementSelector(el) {
+                if (el.id) return '#' + el.id;
+                if (el.name) return '[name="' + el.name + '"]';
+                if (el.className && typeof el.className === 'string') {
+                    var cls = el.className.trim().split(/\\s+/);
+                    if (cls.length > 0 && cls[0]) return '.' + cls[0];
                 }
-                return element.tagName.toLowerCase();
+                for (var attr of ['data-test', 'data-testid', 'data-cy']) {
+                    var v = el.getAttribute(attr);
+                    if (v) return '[' + attr + '="' + v + '"]';
+                }
+                return el.tagName.toLowerCase();
             }
-            
-            // Track input changes with debouncing
-            function trackInputChange(element) {
-                const selector = getElementSelector(element);
-                const currentValue = element.value;
-                
-                // Clear existing timeout for this element
-                const existingTimeout = window.seleniumInputTracking.get(selector);
-                if (existingTimeout) {
-                    clearTimeout(existingTimeout);
-                }
-                
-                // Set new timeout to capture final value after user stops typing
-                const timeout = setTimeout(() => {
-                    if (element.value && element.value.trim().length > 0) {
-                        const eventData = {
-                            type: 'text_input',
-                            value: element.value,
-                            selector: selector,
-                            elementType: element.type || 'text',
-                            tagName: element.tagName.toLowerCase(),
-                            timestamp: Date.now()
-                        };
-                        
-                        window.seleniumRecorderEvents.push(eventData);
-                        console.log('Captured text input:', eventData);
+
+            function push(evt) { window.seleniumRecorderEvents.push(evt); }
+
+            // --- Text input (debounced) ---
+            function trackInput(el) {
+                var sel = getElementSelector(el);
+                var t = window.seleniumInputTracking.get(sel);
+                if (t) clearTimeout(t);
+                window.seleniumInputTracking.set(sel, setTimeout(function() {
+                    if (el.value && el.value.trim().length > 0) {
+                        push({type:'text_input', value:el.value, selector:sel,
+                              elementType:el.type||'text', tagName:el.tagName.toLowerCase(),
+                              timestamp:Date.now()});
                     }
-                }, 1000); // Wait 1 second after user stops typing
-                
-                window.seleniumInputTracking.set(selector, timeout);
+                }, 1000));
             }
-            
-            // Monitor input and textarea elements
-            document.addEventListener('input', function(event) {
-                const element = event.target;
-                if (element.tagName.toLowerCase() === 'input' || element.tagName.toLowerCase() === 'textarea') {
-                    trackInputChange(element);
+            document.addEventListener('input', function(e) {
+                var tag = e.target.tagName.toLowerCase();
+                if (tag === 'input' || tag === 'textarea') trackInput(e.target);
+            }, true);
+
+            // --- Click ---
+            document.addEventListener('click', function(e) {
+                var el = e.target;
+                var tag = el.tagName.toLowerCase();
+                // Skip text inputs (handled by input tracking)
+                if (tag === 'textarea') return;
+                if (tag === 'input' && ['text','email','password','search','url','tel','number'].indexOf(el.type) !== -1) return;
+                push({type:'click', selector:getElementSelector(el), tagName:tag,
+                      elementType:el.type||'', text:(el.textContent||'').trim().substring(0,50),
+                      href:el.href||'', checked:el.checked, timestamp:Date.now()});
+            }, true);
+
+            // --- Double-click ---
+            document.addEventListener('dblclick', function(e) {
+                var el = e.target;
+                push({type:'double_click', selector:getElementSelector(el),
+                      tagName:el.tagName.toLowerCase(),
+                      text:(el.textContent||'').trim().substring(0,50), timestamp:Date.now()});
+            }, true);
+
+            // --- Right-click ---
+            document.addEventListener('contextmenu', function(e) {
+                var el = e.target;
+                push({type:'right_click', selector:getElementSelector(el),
+                      tagName:el.tagName.toLowerCase(), timestamp:Date.now()});
+            }, true);
+
+            // --- Scroll (debounced) ---
+            (function() {
+                var st = null;
+                window.addEventListener('scroll', function() {
+                    if (st) clearTimeout(st);
+                    st = setTimeout(function() {
+                        push({type:'scroll', scrollX:Math.round(window.scrollX),
+                              scrollY:Math.round(window.scrollY), timestamp:Date.now()});
+                    }, 500);
+                }, true);
+            })();
+
+            // --- Select / dropdown change ---
+            document.addEventListener('change', function(e) {
+                var el = e.target;
+                if (el.tagName.toLowerCase() === 'select') {
+                    var opt = el.options[el.selectedIndex];
+                    push({type:'select_change', selector:getElementSelector(el),
+                          value:opt.value, text:opt.text, timestamp:Date.now()});
                 }
             }, true);
-            
-            // Monitor keydown for special keys
-            document.addEventListener('keydown', function(event) {
-                const element = event.target;
-                const key = event.key;
-                
-                // Only capture special keys, not regular letters/numbers
-                const specialKeys = ['Enter', 'Tab', 'Escape', 'Backspace', 'Delete', 
-                                   'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight',
-                                   'Home', 'End', 'PageUp', 'PageDown', 'F1', 'F2', 'F3', 'F4', 'F5', 'F6', 'F7', 'F8', 'F9', 'F10', 'F11', 'F12'];
-                
-                if (specialKeys.includes(key) || event.ctrlKey || event.altKey || event.metaKey) {
-                    const eventData = {
-                        type: 'special_key',
-                        key: key,
-                        ctrlKey: event.ctrlKey,
-                        shiftKey: event.shiftKey,
-                        altKey: event.altKey,
-                        metaKey: event.metaKey,
-                        selector: getElementSelector(element),
-                        tagName: element.tagName.toLowerCase(),
-                        timestamp: Date.now()
-                    };
-                    
-                    window.seleniumRecorderEvents.push(eventData);
-                    console.log('Captured special key:', eventData);
+
+            // --- Drag & Drop ---
+            (function() {
+                var src = null;
+                document.addEventListener('dragstart', function(e) {
+                    src = {selector:getElementSelector(e.target), tagName:e.target.tagName.toLowerCase()};
+                }, true);
+                document.addEventListener('drop', function(e) {
+                    if (src) {
+                        push({type:'drag_drop', sourceSelector:src.selector,
+                              targetSelector:getElementSelector(e.target), timestamp:Date.now()});
+                        src = null;
+                    }
+                }, true);
+            })();
+
+            // --- Special keys ---
+            document.addEventListener('keydown', function(e) {
+                var key = e.key;
+                var specials = ['Enter','Tab','Escape','Backspace','Delete',
+                    'ArrowUp','ArrowDown','ArrowLeft','ArrowRight',
+                    'Home','End','PageUp','PageDown',
+                    'F1','F2','F3','F4','F5','F6','F7','F8','F9','F10','F11','F12'];
+                if (specials.indexOf(key) !== -1 || e.ctrlKey || e.altKey || e.metaKey) {
+                    push({type:'special_key', key:key, ctrlKey:e.ctrlKey, shiftKey:e.shiftKey,
+                          altKey:e.altKey, metaKey:e.metaKey,
+                          selector:getElementSelector(e.target),
+                          tagName:e.target.tagName.toLowerCase(), timestamp:Date.now()});
                 }
             }, true);
-            
-            // Monitor form submissions
-            document.addEventListener('submit', function(event) {
-                const form = event.target;
-                const eventData = {
-                    type: 'form_submit',
-                    selector: getElementSelector(form),
-                    timestamp: Date.now()
-                };
-                
-                window.seleniumRecorderEvents.push(eventData);
-                console.log('Captured form submit:', eventData);
+
+            // --- Form submit ---
+            document.addEventListener('submit', function(e) {
+                push({type:'form_submit', selector:getElementSelector(e.target), timestamp:Date.now()});
             }, true);
-            
-            console.log('Selenium Recorder: Enhanced keyboard monitoring initialized');
+
+            console.log('Selenium Recorder: Full interaction monitoring initialized');
             """
-            
+
             self.driver.execute_script(js_code)
-            print("JavaScript monitoring injected successfully")
         except Exception as e:
-            print(f"Failed to inject keyboard monitor: {e}")
+            print(f"Failed to inject interaction monitor: {e}")
     
     def monitor_interactions(self):
         """Monitor browser for user interactions"""
         last_url = ""
-        last_active_element = None
-        last_page_source_hash = 0
-        
+        known_iframes = set()
+
         while self.is_recording and self.driver:
             try:
                 current_url = self.driver.current_url
-                
+
                 # Detect URL changes (navigation)
                 if current_url != last_url and last_url:
                     action = {
@@ -399,240 +422,161 @@ Note: Make sure you have ChromeDriver installed and in your PATH
                         'timestamp': datetime.now().strftime("%H:%M:%S")
                     }
                     self.add_action(action)
+                    # Re-inject JS on new pages
+                    self.inject_interaction_monitor()
+                    known_iframes.clear()
                 last_url = current_url
-                
-                # Check for keyboard/input events captured by JavaScript
-                self.check_keyboard_events()
-                
-                # Get currently active element for click detection
+
+                # Collect events from the main frame
+                self.check_js_events()
+
+                # Detect iframes and inject JS / collect events from them
                 try:
-                    active_element = self.driver.switch_to.active_element
-                    
-                    # Check if focus changed to a new element (potential click)
-                    if active_element != last_active_element:
-                        self.check_element_interaction(active_element, last_active_element)
-                        last_active_element = active_element
-                        
+                    iframes = self.driver.find_elements(By.TAG_NAME, "iframe")
+                    for i, iframe in enumerate(iframes):
+                        try:
+                            self.driver.switch_to.frame(iframe)
+                            if i not in known_iframes:
+                                self.inject_interaction_monitor()
+                                known_iframes.add(i)
+                            self.check_js_events(frame_index=i)
+                            self.driver.switch_to.default_content()
+                        except Exception:
+                            self.driver.switch_to.default_content()
                 except Exception:
                     pass
-                
-                # Check for page changes (form submissions, etc.)
-                try:
-                    current_hash = hash(self.driver.page_source[:1000])
-                    if current_hash != last_page_source_hash and last_page_source_hash != 0:
-                        # Page content changed
-                        pass
-                    last_page_source_hash = current_hash
-                except Exception:
-                    pass
-                
-                time.sleep(0.5)  # Check every 500ms
-                
+
+                time.sleep(0.5)
+
             except Exception as e:
                 if self.is_recording:
                     print(f"Monitoring error: {e}")
                 break
     
-    def check_keyboard_events(self):
-        """Check for captured keyboard events from JavaScript"""
+    def check_js_events(self, frame_index=None):
+        """Collect and process events captured by JavaScript"""
         try:
-            # Get events from JavaScript
             events = self.driver.execute_script("return window.seleniumRecorderEvents || [];")
-            
-            if events:
-                print(f"Retrieved {len(events)} events from JavaScript")
-            
-            # Clear the events array to avoid reprocessing
             self.driver.execute_script("window.seleniumRecorderEvents = [];")
-            
+
             for event_data in events:
+                if frame_index is not None:
+                    event_data['_frame_index'] = frame_index
                 self.process_js_event(event_data)
-                
+
         except Exception as e:
-            print(f"Error checking keyboard events: {e}")
-    
+            print(f"Error checking JS events: {e}")
+
     def process_js_event(self, event_data):
         """Process events captured by JavaScript"""
         try:
             event_type = event_data.get('type')
-            print(f"Processing event: {event_type}")
-            
+            ts = datetime.now().strftime("%H:%M:%S")
+            frame_index = event_data.get('_frame_index')
+            action = None
+
             if event_type == 'text_input':
                 selector = event_data.get('selector', '')
                 value = event_data.get('value', '')
-                
-                # Avoid duplicates
                 if not self.is_duplicate_input(selector, value):
                     action = {
-                        'type': 'type_text',
-                        'selector': selector,
-                        'value': value,
-                        'input_type': event_data.get('elementType', 'text'),
-                        'timestamp': datetime.now().strftime("%H:%M:%S")
+                        'type': 'type_text', 'selector': selector,
+                        'value': value, 'input_type': event_data.get('elementType', 'text'),
+                        'timestamp': ts
                     }
-                    print(f"Adding text input action: {action}")
-                    self.add_action(action)
-                    
-            elif event_type == 'special_key':
-                key = event_data.get('key', '')
+
+            elif event_type == 'click':
                 selector = event_data.get('selector', '')
-                
+                tag = event_data.get('tagName', '')
+                etype = event_data.get('elementType', '')
+
+                if tag == 'input' and etype in ('checkbox', 'radio'):
+                    action = {
+                        'type': f'click_{etype}', 'selector': selector,
+                        'checked': event_data.get('checked', False), 'timestamp': ts
+                    }
+                elif tag == 'input' and etype == 'submit':
+                    action = {'type': 'click_submit', 'selector': selector, 'timestamp': ts}
+                elif tag == 'button':
+                    action = {
+                        'type': 'click_button', 'selector': selector,
+                        'text': event_data.get('text', ''), 'timestamp': ts
+                    }
+                elif tag == 'a':
+                    action = {
+                        'type': 'click_link', 'selector': selector,
+                        'href': event_data.get('href', ''),
+                        'text': event_data.get('text', ''), 'timestamp': ts
+                    }
+                elif tag == 'select':
+                    pass  # Handled by select_change
+                else:
+                    action = {
+                        'type': 'click_element', 'selector': selector,
+                        'tag': tag, 'text': event_data.get('text', ''), 'timestamp': ts
+                    }
+
+            elif event_type == 'double_click':
                 action = {
-                    'type': 'keypress',
-                    'key': key,
-                    'selector': selector,
+                    'type': 'double_click', 'selector': event_data.get('selector', ''),
+                    'text': event_data.get('text', ''), 'timestamp': ts
+                }
+
+            elif event_type == 'right_click':
+                action = {
+                    'type': 'right_click', 'selector': event_data.get('selector', ''),
+                    'timestamp': ts
+                }
+
+            elif event_type == 'scroll':
+                action = {
+                    'type': 'scroll',
+                    'scrollX': event_data.get('scrollX', 0),
+                    'scrollY': event_data.get('scrollY', 0),
+                    'timestamp': ts
+                }
+
+            elif event_type == 'select_change':
+                action = {
+                    'type': 'select_option', 'selector': event_data.get('selector', ''),
+                    'value': event_data.get('value', ''),
+                    'text': event_data.get('text', ''), 'timestamp': ts
+                }
+
+            elif event_type == 'drag_drop':
+                action = {
+                    'type': 'drag_drop',
+                    'sourceSelector': event_data.get('sourceSelector', ''),
+                    'targetSelector': event_data.get('targetSelector', ''),
+                    'timestamp': ts
+                }
+
+            elif event_type == 'special_key':
+                action = {
+                    'type': 'keypress', 'key': event_data.get('key', ''),
+                    'selector': event_data.get('selector', ''),
                     'modifiers': {
                         'ctrl': event_data.get('ctrlKey', False),
                         'shift': event_data.get('shiftKey', False),
                         'alt': event_data.get('altKey', False),
                         'meta': event_data.get('metaKey', False)
                     },
-                    'timestamp': datetime.now().strftime("%H:%M:%S")
+                    'timestamp': ts
                 }
-                print(f"Adding keypress action: {action}")
-                self.add_action(action)
-                
+
             elif event_type == 'form_submit':
-                selector = event_data.get('selector', '')
                 action = {
-                    'type': 'submit_form',
-                    'selector': selector,
-                    'timestamp': datetime.now().strftime("%H:%M:%S")
+                    'type': 'submit_form', 'selector': event_data.get('selector', ''),
+                    'timestamp': ts
                 }
-                print(f"Adding form submit action: {action}")
+
+            if action:
+                if frame_index is not None:
+                    action['frame_index'] = frame_index
                 self.add_action(action)
-                
+
         except Exception as e:
             print(f"Error processing JS event: {e}")
-    
-    def check_element_interaction(self, current_element, previous_element):
-        """Check and record element interactions"""
-        try:
-            if not current_element:
-                return
-                
-            tag_name = current_element.tag_name.lower()
-            element_type = current_element.get_attribute('type') or ''
-            
-            # Generate selector for the element
-            selector = self.generate_selector(current_element)
-            
-            # Detect different types of interactions
-            action = None
-            
-            if tag_name == 'input':
-                if element_type in ['text', 'email', 'password', 'search', 'url', 'tel']:
-                    # Text input - will be captured by keyboard monitoring
-                    pass
-                elif element_type in ['checkbox', 'radio']:
-                    is_checked = current_element.is_selected()
-                    action = {
-                        'type': 'click_checkbox' if element_type == 'checkbox' else 'click_radio',
-                        'selector': selector,
-                        'checked': is_checked,
-                        'timestamp': datetime.now().strftime("%H:%M:%S")
-                    }
-                elif element_type == 'submit':
-                    action = {
-                        'type': 'click_submit',
-                        'selector': selector,
-                        'timestamp': datetime.now().strftime("%H:%M:%S")
-                    }
-            elif tag_name == 'select':
-                # Select dropdown - will be captured by change monitoring
-                pass
-            elif tag_name == 'button':
-                action = {
-                    'type': 'click_button',
-                    'selector': selector,
-                    'text': current_element.text.strip(),
-                    'timestamp': datetime.now().strftime("%H:%M:%S")
-                }
-            elif tag_name == 'a':
-                href = current_element.get_attribute('href')
-                action = {
-                    'type': 'click_link',
-                    'selector': selector,
-                    'href': href,
-                    'text': current_element.text.strip(),
-                    'timestamp': datetime.now().strftime("%H:%M:%S")
-                }
-            elif current_element.is_enabled() and current_element.is_displayed():
-                # Generic clickable element
-                action = {
-                    'type': 'click_element',
-                    'selector': selector,
-                    'tag': tag_name,
-                    'text': current_element.text.strip()[:50],
-                    'timestamp': datetime.now().strftime("%H:%M:%S")
-                }
-            
-            if action:
-                self.add_action(action)
-                
-        except Exception as e:
-            print(f"Element interaction check error: {e}")
-    
-    def capture_select_value(self, element, selector):
-        """Capture the selected value of a select element"""
-        try:
-            if not self.is_recording:
-                return
-                
-            selected_option = element.first_selected_option
-            value = selected_option.get_attribute('value')
-            text = selected_option.text
-            
-            action = {
-                'type': 'select_option',
-                'selector': selector,
-                'value': value,
-                'text': text,
-                'timestamp': datetime.now().strftime("%H:%M:%S")
-            }
-            self.add_action(action)
-        except Exception as e:
-            print(f"Select capture error: {e}")
-    
-    def generate_selector(self, element):
-        """Generate a CSS selector for the element"""
-        try:
-            # Try ID first
-            element_id = element.get_attribute('id')
-            if element_id:
-                return f"#{element_id}"
-            
-            # Try name attribute
-            name = element.get_attribute('name')
-            if name:
-                return f"[name='{name}']"
-            
-            # Try class
-            class_name = element.get_attribute('class')
-            if class_name:
-                classes = class_name.strip().split()
-                if classes:
-                    return f".{classes[0]}"
-            
-            # Try data attributes
-            for attr in ['data-test', 'data-testid', 'data-cy']:
-                value = element.get_attribute(attr)
-                if value:
-                    return f"[{attr}='{value}']"
-            
-            # Fall back to tag name with index
-            tag_name = element.tag_name.lower()
-            
-            # Get all similar elements
-            similar_elements = self.driver.find_elements(By.TAG_NAME, tag_name)
-            if len(similar_elements) > 1:
-                index = similar_elements.index(element) + 1
-                return f"{tag_name}:nth-of-type({index})"
-            else:
-                return tag_name
-                
-        except Exception:
-            return "unknown"
     
     def add_action(self, action):
         """Add an action to the list and update displays"""
@@ -667,22 +611,23 @@ Note: Make sure you have ChromeDriver installed and in your PATH
         """Format action for display in the listbox"""
         action_type = action['type']
         timestamp = action['timestamp']
-        
+        frame = f" [iframe {action['frame_index']}]" if 'frame_index' in action else ""
+
         if action_type == 'navigate':
             return f"[{timestamp}] Navigate to: {action['url']}"
         elif action_type == 'type_text':
-            return f"[{timestamp}] Type '{action['value']}' in {action['selector']}"
+            return f"[{timestamp}]{frame} Type '{action['value']}' in {action['selector']}"
         elif action_type == 'click_button':
-            return f"[{timestamp}] Click button: {action['selector']}"
+            return f"[{timestamp}]{frame} Click button: {action['selector']}"
         elif action_type == 'click_link':
-            return f"[{timestamp}] Click link: {action['selector']}"
+            return f"[{timestamp}]{frame} Click link: {action['selector']}"
         elif action_type in ['click_checkbox', 'click_radio']:
             state = "checked" if action.get('checked') else "unchecked"
-            return f"[{timestamp}] {action_type.replace('_', ' ').title()}: {action['selector']} ({state})"
+            return f"[{timestamp}]{frame} {action_type.replace('_', ' ').title()}: {action['selector']} ({state})"
         elif action_type == 'select_option':
-            return f"[{timestamp}] Select '{action['text']}' from {action['selector']}"
+            return f"[{timestamp}]{frame} Select '{action['text']}' from {action['selector']}"
         elif action_type == 'click_submit':
-            return f"[{timestamp}] Click submit: {action['selector']}"
+            return f"[{timestamp}]{frame} Click submit: {action['selector']}"
         elif action_type == 'keypress':
             modifiers = action.get('modifiers', {})
             modifier_text = ""
@@ -690,9 +635,17 @@ Note: Make sure you have ChromeDriver installed and in your PATH
             if modifiers.get('shift'): modifier_text += "Shift+"
             if modifiers.get('alt'): modifier_text += "Alt+"
             if modifiers.get('meta'): modifier_text += "Meta+"
-            return f"[{timestamp}] Press {modifier_text}{action['key']} in {action['selector']}"
+            return f"[{timestamp}]{frame} Press {modifier_text}{action['key']} in {action['selector']}"
+        elif action_type == 'double_click':
+            return f"[{timestamp}]{frame} Double-click: {action['selector']}"
+        elif action_type == 'right_click':
+            return f"[{timestamp}]{frame} Right-click: {action['selector']}"
+        elif action_type == 'scroll':
+            return f"[{timestamp}] Scroll to ({action['scrollX']}, {action['scrollY']})"
+        elif action_type == 'drag_drop':
+            return f"[{timestamp}]{frame} Drag {action['sourceSelector']} -> {action['targetSelector']}"
         else:
-            return f"[{timestamp}] {action_type}: {action.get('selector', 'N/A')}"
+            return f"[{timestamp}]{frame} {action_type}: {action.get('selector', 'N/A')}"
     
     def update_code_display(self):
         """Update the generated code display"""
@@ -701,23 +654,28 @@ Note: Make sure you have ChromeDriver installed and in your PATH
         self.code_text.delete(1.0, tk.END)
         self.code_text.insert(1.0, code)
     
+    def _needs_action_chains(self):
+        """Check if any action requires ActionChains"""
+        return any(a['type'] in ('double_click', 'right_click', 'drag_drop')
+                   for a in self.actions)
+
     def generate_python_code(self):
         """Generate Python Selenium code from recorded actions"""
         if not self.actions:
             return """# No actions recorded yet.
 # 1. Launch browser
-# 2. Navigate to a website  
+# 2. Navigate to a website
 # 3. Start recording
 # 4. Interact with the webpage
 # 5. Generated code will appear here"""
-        
-        code_lines = [
+
+        imports = [
             "#!/usr/bin/env python3",
-            "\"\"\"",
+            '"""',
             "Generated Selenium WebDriver script",
             f"Created on: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}",
             f"Total actions: {len(self.actions)}",
-            "\"\"\"",
+            '"""',
             "",
             "from selenium import webdriver",
             "from selenium.webdriver.common.by import By",
@@ -725,7 +683,14 @@ Note: Make sure you have ChromeDriver installed and in your PATH
             "from selenium.webdriver.support import expected_conditions as EC",
             "from selenium.webdriver.common.keys import Keys",
             "from selenium.webdriver.chrome.options import Options",
-            "import time",
+        ]
+
+        if self._needs_action_chains():
+            imports.append("from selenium.webdriver.common.action_chains import ActionChains")
+
+        imports.append("import time")
+
+        code_lines = imports + [
             "",
             "def main():",
             "    # Setup Chrome options",
@@ -742,12 +707,27 @@ Note: Make sure you have ChromeDriver installed and in your PATH
             "        driver.maximize_window()",
             ""
         ]
-        
+
+        current_frame = None
         for i, action in enumerate(self.actions):
+            # Handle iframe switching
+            action_frame = action.get('frame_index')
+            if action_frame != current_frame:
+                if current_frame is not None:
+                    code_lines.append("        driver.switch_to.default_content()")
+                if action_frame is not None:
+                    code_lines.append(f"        driver.switch_to.frame(driver.find_elements(By.TAG_NAME, 'iframe')[{action_frame}])")
+                current_frame = action_frame
+
             code_lines.append(f"        # Action {i+1}: {action['type']} at {action['timestamp']}")
             code_lines.extend(self.generate_action_code(action))
             code_lines.append("")
-        
+
+        # Switch back if we ended inside a frame
+        if current_frame is not None:
+            code_lines.append("        driver.switch_to.default_content()")
+            code_lines.append("")
+
         code_lines.extend([
             "        # Wait to see results",
             "        time.sleep(3)",
@@ -761,7 +741,7 @@ Note: Make sure you have ChromeDriver installed and in your PATH
             "if __name__ == '__main__':",
             "    main()"
         ])
-        
+
         return "\n".join(code_lines)
     
     def generate_action_code(self, action):
@@ -769,25 +749,24 @@ Note: Make sure you have ChromeDriver installed and in your PATH
         lines = []
         action_type = action['type']
         selector = action.get('selector', '')
-        
+
         # Convert selector to By locator
-        by_locator = self.selector_to_by(selector)
-        
+        by_locator = self.selector_to_by(selector) if selector else None
+
         if action_type == 'navigate':
             lines.append(f"        driver.get('{action['url']}')")
             lines.append("        wait.until(EC.presence_of_element_located((By.TAG_NAME, 'body')))")
-            
+
         elif action_type == 'type_text':
             lines.append(f"        element = wait.until(EC.element_to_be_clickable({by_locator}))")
             lines.append("        element.clear()")
             lines.append(f"        element.send_keys('{self.escape_string(action['value'])}')")
-            
+
         elif action_type == 'keypress':
             lines.append(f"        element = wait.until(EC.element_to_be_clickable({by_locator}))")
             key = action['key']
             modifiers = action.get('modifiers', {})
-            
-            # Handle special keys
+
             if key == 'Enter':
                 lines.append("        element.send_keys(Keys.RETURN)")
             elif key == 'Tab':
@@ -802,23 +781,22 @@ Note: Make sure you have ChromeDriver installed and in your PATH
                 arrow_key = key.replace('Arrow', '').upper()
                 lines.append(f"        element.send_keys(Keys.ARROW_{arrow_key})")
             else:
-                # Handle modifier combinations
                 key_combination = []
                 if modifiers.get('ctrl'): key_combination.append("Keys.CONTROL")
                 if modifiers.get('shift'): key_combination.append("Keys.SHIFT")
                 if modifiers.get('alt'): key_combination.append("Keys.ALT")
                 if modifiers.get('meta'): key_combination.append("Keys.META")
-                
+
                 if key_combination:
                     key_combination.append(f"'{key}'")
                     lines.append(f"        element.send_keys({', '.join(key_combination)})")
                 else:
                     lines.append(f"        element.send_keys('{self.escape_string(key)}')")
-            
+
         elif action_type in ['click_button', 'click_link', 'click_element', 'click_submit']:
             lines.append(f"        element = wait.until(EC.element_to_be_clickable({by_locator}))")
             lines.append("        element.click()")
-            
+
         elif action_type in ['click_checkbox', 'click_radio']:
             lines.append(f"        element = wait.until(EC.element_to_be_clickable({by_locator}))")
             if action.get('checked') is not None:
@@ -826,7 +804,7 @@ Note: Make sure you have ChromeDriver installed and in your PATH
                 lines.append("            element.click()")
             else:
                 lines.append("        element.click()")
-                
+
         elif action_type == 'select_option':
             lines.append(f"        select_element = wait.until(EC.presence_of_element_located({by_locator}))")
             lines.append("        select = Select(select_element)")
@@ -834,14 +812,34 @@ Note: Make sure you have ChromeDriver installed and in your PATH
                 lines.append(f"        select.select_by_value('{self.escape_string(action['value'])}')")
             else:
                 lines.append(f"        select.select_by_visible_text('{self.escape_string(action['text'])}')")
-                
+
         elif action_type in ['submit_form', 'form_submit']:
             lines.append(f"        form = wait.until(EC.presence_of_element_located({by_locator}))")
             lines.append("        form.submit()")
-        
+
+        elif action_type == 'double_click':
+            lines.append(f"        element = wait.until(EC.element_to_be_clickable({by_locator}))")
+            lines.append("        ActionChains(driver).double_click(element).perform()")
+
+        elif action_type == 'right_click':
+            lines.append(f"        element = wait.until(EC.element_to_be_clickable({by_locator}))")
+            lines.append("        ActionChains(driver).context_click(element).perform()")
+
+        elif action_type == 'scroll':
+            sx = action.get('scrollX', 0)
+            sy = action.get('scrollY', 0)
+            lines.append(f"        driver.execute_script('window.scrollTo({sx}, {sy})')")
+
+        elif action_type == 'drag_drop':
+            src_locator = self.selector_to_by(action.get('sourceSelector', ''))
+            tgt_locator = self.selector_to_by(action.get('targetSelector', ''))
+            lines.append(f"        source = wait.until(EC.presence_of_element_located({src_locator}))")
+            lines.append(f"        target = wait.until(EC.presence_of_element_located({tgt_locator}))")
+            lines.append("        ActionChains(driver).drag_and_drop(source, target).perform()")
+
         # Add a small wait after each action
         lines.append("        time.sleep(0.5)")
-        
+
         return lines
     
     def selector_to_by(self, selector):
@@ -852,7 +850,6 @@ Note: Make sure you have ChromeDriver installed and in your PATH
             return f"(By.CLASS_NAME, '{selector[1:]}')"
         elif selector.startswith('[') and '=' in selector:
             # Parse attribute selector like [name='username']
-            import re
             match = re.match(r'\[(\w+)=\'([^\']+)\'\]', selector) or re.match(r'\[(\w+)="([^"]+)"\]', selector)
             if match:
                 attr, value = match.groups()
@@ -929,17 +926,16 @@ def check_dependencies():
     except ImportError:
         print("Selenium not found. Installing...")
         subprocess.check_call([sys.executable, "-m", "pip", "install", "selenium"])
-    
-    # Check if ChromeDriver is available
-    try:
-        from selenium import webdriver
-        driver = webdriver.Chrome()
-        driver.quit()
-        print("ChromeDriver is available")
-    except Exception as e:
-        print(f"ChromeDriver issue: {e}")
-        print("Please install ChromeDriver and ensure it's in your PATH")
-        print("Download from: https://chromedriver.chromium.org/")
+
+    # Verify browser driver modules are available (without launching a browser)
+    for browser, module in [("Chrome", "selenium.webdriver.chrome.service"),
+                            ("Firefox", "selenium.webdriver.firefox.service"),
+                            ("Edge", "selenium.webdriver.edge.service")]:
+        try:
+            __import__(module)
+            print(f"{browser} WebDriver module available")
+        except ImportError:
+            print(f"Warning: {browser} WebDriver module not available")
 
 if __name__ == "__main__":
     print("🎭 Selenium WebDriver Interaction Recorder")
