@@ -23,6 +23,530 @@ import sys
 import os
 import re
 from datetime import datetime
+import requests
+
+AI_CONFIG_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ai_config.json")
+AI_BASE_URL = "https://api.z.ai/api/coding/paas/v4"
+
+
+class AIClient:
+    """Client for communicating with GLM-5 API via z.ai"""
+
+    def __init__(self, api_key: str = 'ba02b352de554e0dba19ea978890246f.qYa6NF3O0wUcaINX', model: str = "glm-4"):
+        self.api_key = api_key
+        self.model = model
+
+    def send_message(self, messages: list) -> str:
+        url = f"{AI_BASE_URL}/chat/completions"
+        headers = {
+            "Authorization": f"Bearer {self.api_key}",
+            "Content-Type": "application/json",
+        }
+        payload = {
+            "model": self.model,
+            "messages": messages,
+            "temperature": 0.3,
+            "max_tokens": 4096,
+        }
+        try:
+            response = requests.post(url, headers=headers, json=payload, timeout=60)
+            response.raise_for_status()
+            data = response.json()
+            return data["choices"][0]["message"]["content"]
+        except requests.exceptions.HTTPError as e:
+            return f"خطأ HTTP {response.status_code}: {response.text}"
+        except requests.exceptions.ConnectionError:
+            return "خطأ: تعذّر الاتصال بالـ API. تحقق من الاتصال بالإنترنت."
+        except requests.exceptions.Timeout:
+            return "خطأ: انتهت مهلة الطلب. حاول مجددًا."
+        except Exception as e:
+            return f"خطأ غير متوقع: {str(e)}"
+
+    @staticmethod
+    def build_system_prompt(current_code: str) -> str:
+        return (
+            "أنت مساعد متخصص في كتابة وتعديل كود Python/Selenium.\n"
+            "لديك الكود المُولَّد حاليًا من أداة Selenium Recorder:\n\n"
+            f"```python\n{current_code}\n```\n\n"
+            "مهمتك:\n"
+            "- تعديل الكود أو شرحه حسب طلب المستخدم\n"
+            "- إذا أُعطيت بيانات من ملف، استخدمها في التكرارات بشكل صحيح\n"
+            "- أجب بكود Python نظيف ومباشر عند الطلب\n"
+            "- ضع الكود دائمًا داخل ```python ... ```"
+        )
+
+
+def load_ai_config() -> dict:
+    if os.path.exists(AI_CONFIG_FILE):
+        try:
+            with open(AI_CONFIG_FILE, "r", encoding="utf-8") as f:
+                return json.load(f)
+        except Exception:
+            pass
+    return {}
+
+
+def save_ai_config(config: dict):
+    with open(AI_CONFIG_FILE, "w", encoding="utf-8") as f:
+        json.dump(config, f, ensure_ascii=False, indent=2)
+
+
+class AIConfigDialog:
+    """Dialog for entering the API key"""
+
+    def __init__(self, parent):
+        self.result = None
+        self.dialog = tk.Toplevel(parent)
+        self.dialog.title("إعداد AI - GLM API Key")
+        self.dialog.geometry("480x200")
+        self.dialog.resizable(False, False)
+        self.dialog.grab_set()
+
+        config = load_ai_config()
+
+        ttk.Label(self.dialog, text="أدخل API Key الخاص بـ z.ai:", font=("Arial", 11)).pack(pady=(20, 5))
+
+        self.key_var = tk.StringVar(value=config.get("api_key", ""))
+        key_entry = ttk.Entry(self.dialog, textvariable=self.key_var, width=55, show="*")
+        key_entry.pack(padx=20, pady=5)
+
+        model_frame = ttk.Frame(self.dialog)
+        model_frame.pack(pady=5)
+        ttk.Label(model_frame, text="النموذج:").pack(side=tk.LEFT, padx=5)
+        self.model_var = tk.StringVar(value=config.get("model", "glm-4"))
+        model_entry = ttk.Entry(model_frame, textvariable=self.model_var, width=20)
+        model_entry.pack(side=tk.LEFT)
+
+        btn_frame = ttk.Frame(self.dialog)
+        btn_frame.pack(pady=10)
+        ttk.Button(btn_frame, text="حفظ", command=self._save).pack(side=tk.LEFT, padx=5)
+        ttk.Button(btn_frame, text="إلغاء", command=self.dialog.destroy).pack(side=tk.LEFT, padx=5)
+
+        self.dialog.wait_window()
+
+    def _save(self):
+        key = self.key_var.get().strip()
+        if not key:
+            messagebox.showwarning("تنبيه", "الرجاء إدخال API Key.", parent=self.dialog)
+            return
+        config = {"api_key": key, "model": self.model_var.get().strip() or "glm-4"}
+        save_ai_config(config)
+        self.result = config
+        self.dialog.destroy()
+
+
+class AIChatWindow:
+    """Floating AI chat window that has context of the current generated code"""
+
+    def __init__(self, parent, get_code_fn):
+        self.parent = parent
+        self.get_code_fn = get_code_fn
+        self.ai_client = None
+        self.messages = []
+
+        config = load_ai_config()
+        if not config.get("api_key"):
+            dlg = AIConfigDialog(parent)
+            config = load_ai_config()
+        if not config.get("api_key"):
+            return
+
+        self.ai_client = AIClient(config["api_key"], config.get("model", "glm-4"))
+        self._build_window()
+        self._init_conversation()
+
+    def _build_window(self):
+        self.win = tk.Toplevel(self.parent)
+        self.win.title("🤖 AI Chat - Selenium Assistant")
+        self.win.geometry("720x640")
+        self.win.resizable(True, True)
+        self.win.configure(bg="#eae6df")
+        self.thinking_widget = None
+
+        # ── Header ──
+        header = tk.Frame(self.win, bg="#075e54", pady=10)
+        header.pack(fill=tk.X)
+        tk.Label(header, text="🤖  AI Assistant", bg="#075e54", fg="white",
+                 font=("Tahoma", 14, "bold")).pack(side=tk.LEFT, padx=15)
+        tk.Button(header, text="🔄 تحديث", command=self._refresh_code,
+                  bg="#064e46", fg="white", relief=tk.FLAT, padx=10, pady=3,
+                  font=("Tahoma", 11), cursor="hand2",
+                  activebackground="#053d37").pack(side=tk.RIGHT, padx=6)
+        tk.Button(header, text="🗑 مسح", command=self._clear_chat,
+                  bg="#064e46", fg="white", relief=tk.FLAT, padx=10, pady=3,
+                  font=("Tahoma", 11), cursor="hand2",
+                  activebackground="#053d37").pack(side=tk.RIGHT, padx=2)
+
+        # ── Chat bubbles area ──
+        chat_outer = tk.Frame(self.win, bg="#eae6df")
+        chat_outer.pack(fill=tk.BOTH, expand=True)
+
+        self.chat_canvas = tk.Canvas(chat_outer, bg="#eae6df", highlightthickness=0)
+        vscroll = ttk.Scrollbar(chat_outer, orient="vertical",
+                                command=self.chat_canvas.yview)
+
+        self.bubble_frame = tk.Frame(self.chat_canvas, bg="#eae6df")
+        self.bubble_frame.bind(
+            "<Configure>",
+            lambda e: self.chat_canvas.configure(
+                scrollregion=self.chat_canvas.bbox("all")))
+
+        self._canvas_win_id = self.chat_canvas.create_window(
+            (0, 0), window=self.bubble_frame, anchor="nw")
+        self.chat_canvas.configure(yscrollcommand=vscroll.set)
+        self.chat_canvas.bind(
+            "<Configure>",
+            lambda e: self.chat_canvas.itemconfig(self._canvas_win_id, width=e.width))
+        self.chat_canvas.bind(
+            "<MouseWheel>",
+            lambda e: self.chat_canvas.yview_scroll(int(-1 * (e.delta / 120)), "units"))
+
+        vscroll.pack(side=tk.RIGHT, fill=tk.Y)
+        self.chat_canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+
+        # ── Input bar ──
+        input_bar = tk.Frame(self.win, bg="#f0f0f0", padx=10, pady=8)
+        input_bar.pack(fill=tk.X, side=tk.BOTTOM)
+        input_bar.columnconfigure(0, weight=1)
+
+        entry_wrap = tk.Frame(input_bar, bg="white", padx=10, pady=7,
+                              highlightbackground="#cccccc", highlightthickness=1)
+        entry_wrap.grid(row=0, column=0, sticky=(tk.W, tk.E), padx=(0, 8))
+
+        self.input_var = tk.StringVar()
+        self.input_entry = tk.Entry(
+            entry_wrap, textvariable=self.input_var,
+            font=("Tahoma", 12), bg="white", fg="#1a1a1a",
+            relief=tk.FLAT, bd=0, insertbackground="#075e54")
+        self.input_entry.pack(fill=tk.X)
+        self.input_entry.bind("<Return>", lambda e: self._send())
+
+        self.send_btn = tk.Button(
+            input_bar, text="➤", command=self._send,
+            bg="#25d366", fg="white", relief=tk.FLAT,
+            font=("Tahoma", 15, "bold"), padx=14, pady=5,
+            cursor="hand2", activebackground="#1fb855")
+        self.send_btn.grid(row=0, column=1)
+
+    def _init_conversation(self):
+        code = self.get_code_fn()
+        system_prompt = AIClient.build_system_prompt(code)
+        self.messages = [{"role": "system", "content": system_prompt}]
+        self._append_chat("AI", "مرحبا! أنا أعرف الكود المُولَّد حاليًا. كيف يمكنني مساعدتك؟")
+
+    def _refresh_code(self):
+        code = self.get_code_fn()
+        system_prompt = AIClient.build_system_prompt(code)
+        if self.messages and self.messages[0]["role"] == "system":
+            self.messages[0]["content"] = system_prompt
+        else:
+            self.messages.insert(0, {"role": "system", "content": system_prompt})
+        self._append_chat("System", "✅ تم تحديث الكود في سياق الشات.")
+
+    def _clear_chat(self):
+        for w in self.bubble_frame.winfo_children():
+            w.destroy()
+        self.thinking_widget = None
+        self._init_conversation()
+
+    def _send(self):
+        text = self.input_var.get().strip()
+        if not text or not self.ai_client:
+            return
+        self.input_var.set("")
+        self._append_chat("أنت", text)
+        self.messages.append({"role": "user", "content": text})
+        self.send_btn.config(state=tk.DISABLED)
+        self.thinking_widget = self._append_chat("AI", "جارٍ التفكير...", tag="thinking_tag")
+        threading.Thread(target=self._fetch_response, daemon=True).start()
+
+    def _fetch_response(self):
+        reply = self.ai_client.send_message(self.messages)
+        self.messages.append({"role": "assistant", "content": reply})
+        self.win.after(0, lambda: self._replace_last_thinking(reply))
+
+    def _append_chat(self, sender: str, text: str, tag: str = None):
+        is_user = (sender == "أنت")
+
+        row = tk.Frame(self.bubble_frame, bg="#eae6df", pady=3)
+        row.pack(fill=tk.X, padx=8)
+
+        bubble_bg = "#dcf8c6" if is_user else "#ffffff"
+        bubble_fg = "#1a1a1a"
+
+        bubble = tk.Frame(row, bg=bubble_bg, padx=11, pady=8,
+                          highlightbackground="#d0d0d0", highlightthickness=1)
+
+        if tag == "thinking_tag":
+            tk.Label(bubble, text=text, bg=bubble_bg, fg="#888888",
+                     font=("Tahoma", 11, "italic"), wraplength=430,
+                     justify=tk.LEFT, anchor=tk.W).pack(anchor=tk.W)
+            bubble.pack(side=tk.LEFT, anchor=tk.W, padx=(4, 80))
+        else:
+            if not is_user:
+                tk.Label(bubble, text="🤖 AI", bg=bubble_bg, fg="#075e54",
+                         font=("Tahoma", 10, "bold")).pack(anchor=tk.W, pady=(0, 4))
+            self._fill_bubble(bubble, text, bubble_bg, bubble_fg)
+            if is_user:
+                bubble.pack(side=tk.RIGHT, anchor=tk.E, padx=(80, 4))
+            else:
+                bubble.pack(side=tk.LEFT, anchor=tk.W, padx=(4, 80))
+
+        self.win.after(50, lambda: self.chat_canvas.yview_moveto(1.0))
+        return row
+
+    def _fill_bubble(self, parent, text: str, bg: str, fg: str):
+        parts = re.split(r"(```(?:python)?\n.*?```)", text, flags=re.DOTALL)
+        for part in parts:
+            if not part:
+                continue
+            if part.startswith("```"):
+                code = re.sub(r"^```(?:python)?\n?", "", part)
+                code = re.sub(r"\n?```$", "", code).strip()
+                code_frame = tk.Frame(parent, bg="#1e1e1e", padx=10, pady=8)
+                code_frame.pack(fill=tk.X, pady=(4, 2))
+                tk.Label(code_frame, text=code, bg="#1e1e1e", fg="#d4d4d4",
+                         font=("Menlo", 10), justify=tk.LEFT, anchor=tk.W,
+                         wraplength=400).pack(anchor=tk.W)
+            else:
+                stripped = part.strip()
+                if stripped:
+                    tk.Label(parent, text=stripped, bg=bg, fg=fg,
+                             font=("Tahoma", 12), wraplength=430,
+                             justify=tk.LEFT, anchor=tk.W).pack(anchor=tk.W)
+
+    def _replace_last_thinking(self, reply: str):
+        if self.thinking_widget:
+            self.thinking_widget.destroy()
+            self.thinking_widget = None
+        self.send_btn.config(state=tk.NORMAL)
+        self._append_chat("AI", reply)
+
+
+class AICodeEditorWindow:
+    """Window for requesting AI-generated code with optional file input"""
+
+    def __init__(self, parent, get_code_fn, apply_code_fn):
+        self.parent = parent
+        self.get_code_fn = get_code_fn
+        self.apply_code_fn = apply_code_fn
+        self.ai_client = None
+        self.file_content = ""
+
+        config = load_ai_config()
+        if not config.get("api_key"):
+            dlg = AIConfigDialog(parent)
+            config = load_ai_config()
+        if not config.get("api_key"):
+            return
+
+        self.ai_client = AIClient(config["api_key"], config.get("model", "glm-4"))
+        self._build_window()
+
+    def _build_window(self):
+        self.win = tk.Toplevel(self.parent)
+        self.win.title("⚡ AI Code Editor")
+        self.win.geometry("780x700")
+        self.win.resizable(True, True)
+        self.win.configure(bg="#1e1e2e")
+
+        # ── Header ──
+        header = tk.Frame(self.win, bg="#181825", pady=12)
+        header.pack(fill=tk.X)
+        tk.Label(header, text="⚡  AI Code Editor", bg="#181825", fg="#cdd6f4",
+                 font=("Tahoma", 14, "bold")).pack(side=tk.LEFT, padx=15)
+        tk.Label(header, text="طلب تعديل أو توليد كود بالذكاء الاصطناعي",
+                 bg="#181825", fg="#6c7086",
+                 font=("Tahoma", 10)).pack(side=tk.LEFT, padx=4)
+
+        body = tk.Frame(self.win, bg="#1e1e2e")
+        body.pack(fill=tk.BOTH, expand=True, padx=14, pady=10)
+
+        # ── File section ──
+        file_header = tk.Frame(body, bg="#1e1e2e")
+        file_header.pack(fill=tk.X, pady=(0, 4))
+        tk.Label(file_header, text="📂  ملف البيانات", bg="#1e1e2e", fg="#89b4fa",
+                 font=("Tahoma", 11, "bold")).pack(side=tk.LEFT)
+        tk.Label(file_header, text="(اختياري)", bg="#1e1e2e", fg="#6c7086",
+                 font=("Tahoma", 9)).pack(side=tk.LEFT, padx=4)
+
+        file_row = tk.Frame(body, bg="#313244", padx=10, pady=8,
+                            highlightbackground="#45475a", highlightthickness=1)
+        file_row.pack(fill=tk.X, pady=(0, 6))
+        file_row.columnconfigure(1, weight=1)
+
+        self.file_btn = tk.Button(
+            file_row, text="اختر ملف", command=self._load_file,
+            bg="#89b4fa", fg="#1e1e2e", relief=tk.FLAT,
+            font=("Tahoma", 10, "bold"), padx=12, pady=4,
+            cursor="hand2", activebackground="#74c7ec")
+        self.file_btn.grid(row=0, column=0, padx=(0, 10))
+
+        self.file_label = tk.Label(file_row, text="لم يُختر ملف بعد",
+                                   bg="#313244", fg="#6c7086",
+                                   font=("Tahoma", 10))
+        self.file_label.grid(row=0, column=1, sticky=tk.W)
+
+        self.file_preview = scrolledtext.ScrolledText(
+            body, height=4,
+            font=("Menlo", 9),
+            bg="#181825", fg="#a6e3a1",
+            insertbackground="white",
+            relief=tk.FLAT, bd=0,
+            padx=10, pady=8,
+            state=tk.DISABLED)
+        self.file_preview.pack(fill=tk.X, pady=(0, 10))
+
+        # ── Request section ──
+        tk.Label(body, text="✏️  الطلب", bg="#1e1e2e", fg="#89b4fa",
+                 font=("Tahoma", 11, "bold")).pack(anchor=tk.W, pady=(0, 4))
+
+        req_wrap = tk.Frame(body, bg="#313244",
+                            highlightbackground="#45475a", highlightthickness=1)
+        req_wrap.pack(fill=tk.X, pady=(0, 8))
+
+        self.request_text = scrolledtext.ScrolledText(
+            req_wrap, height=4,
+            font=("Tahoma", 11),
+            bg="#313244", fg="#cdd6f4",
+            insertbackground="#89b4fa",
+            relief=tk.FLAT, bd=0,
+            padx=12, pady=10,
+            wrap=tk.WORD)
+        self.request_text.pack(fill=tk.X)
+        self.request_text.insert(tk.END, "مثال: خذ البيانات من الملف وكرر العملية لكل سطر")
+
+        # ── Action buttons ──
+        btn_row = tk.Frame(body, bg="#1e1e2e")
+        btn_row.pack(fill=tk.X, pady=(0, 8))
+
+        self.gen_btn = tk.Button(
+            btn_row, text="✨ توليد الكود", command=self._generate,
+            bg="#a6e3a1", fg="#1e1e2e", relief=tk.FLAT,
+            font=("Tahoma", 11, "bold"), padx=16, pady=6,
+            cursor="hand2", activebackground="#94e2d5")
+        self.gen_btn.pack(side=tk.LEFT, padx=(0, 6))
+
+        tk.Button(
+            btn_row, text="🔄 إعادة", command=self._generate,
+            bg="#45475a", fg="#cdd6f4", relief=tk.FLAT,
+            font=("Tahoma", 10), padx=12, pady=6,
+            cursor="hand2", activebackground="#585b70").pack(side=tk.LEFT, padx=(0, 10))
+
+        self.status_lbl = tk.Label(btn_row, text="", bg="#1e1e2e",
+                                   fg="#f38ba8", font=("Tahoma", 10))
+        self.status_lbl.pack(side=tk.LEFT)
+
+        # ── Output code section ──
+        out_header = tk.Frame(body, bg="#1e1e2e")
+        out_header.pack(fill=tk.X, pady=(0, 4))
+        tk.Label(out_header, text="💻  الكود المُنشأ", bg="#1e1e2e", fg="#89b4fa",
+                 font=("Tahoma", 11, "bold")).pack(side=tk.LEFT)
+
+        out_wrap = tk.Frame(body, bg="#181825",
+                            highlightbackground="#45475a", highlightthickness=1)
+        out_wrap.pack(fill=tk.BOTH, expand=True, pady=(0, 8))
+        out_wrap.columnconfigure(0, weight=1)
+        out_wrap.rowconfigure(0, weight=1)
+
+        self.output_text = scrolledtext.ScrolledText(
+            out_wrap,
+            font=("Menlo", 10),
+            bg="#181825", fg="#cdd6f4",
+            insertbackground="#89b4fa",
+            relief=tk.FLAT, bd=0,
+            padx=14, pady=10,
+            wrap=tk.WORD)
+        self.output_text.grid(row=0, column=0, sticky=(tk.W, tk.E, tk.N, tk.S))
+
+        # ── Bottom action bar ──
+        bottom = tk.Frame(self.win, bg="#181825", pady=10)
+        bottom.pack(fill=tk.X, side=tk.BOTTOM)
+
+        tk.Button(
+            bottom, text="📋 نسخ الكود", command=self._copy_code,
+            bg="#45475a", fg="#cdd6f4", relief=tk.FLAT,
+            font=("Tahoma", 10, "bold"), padx=14, pady=6,
+            cursor="hand2", activebackground="#585b70").pack(side=tk.LEFT, padx=(14, 6))
+
+        tk.Button(
+            bottom, text="✅ تطبيق على الكود الرئيسي", command=self._apply_code,
+            bg="#a6e3a1", fg="#1e1e2e", relief=tk.FLAT,
+            font=("Tahoma", 10, "bold"), padx=16, pady=6,
+            cursor="hand2", activebackground="#94e2d5").pack(side=tk.LEFT, padx=4)
+
+    def _load_file(self):
+        path = filedialog.askopenfilename(
+            title="اختر ملف نصي",
+            filetypes=[("Text files", "*.txt"), ("All files", "*.*")]
+        )
+        if not path:
+            return
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                self.file_content = f.read()
+            self.file_label.config(text=f"✅  {os.path.basename(path)}", fg="#a6e3a1")
+            self.file_preview.config(state=tk.NORMAL)
+            self.file_preview.delete(1.0, tk.END)
+            self.file_preview.insert(tk.END, self.file_content[:500] + ("..." if len(self.file_content) > 500 else ""))
+            self.file_preview.config(state=tk.DISABLED)
+        except Exception as e:
+            messagebox.showerror("خطأ", f"تعذّر قراءة الملف:\n{e}", parent=self.win)
+
+    def _generate(self):
+        request = self.request_text.get(1.0, tk.END).strip()
+        if not request:
+            messagebox.showwarning("تنبيه", "الرجاء كتابة الطلب أولًا.", parent=self.win)
+            return
+
+        current_code = self.get_code_fn()
+        system_msg = AIClient.build_system_prompt(current_code)
+
+        user_content = request
+        if self.file_content:
+            user_content += f"\n\nمحتوى الملف:\n```\n{self.file_content}\n```"
+
+        messages = [
+            {"role": "system", "content": system_msg},
+            {"role": "user", "content": user_content},
+        ]
+
+        self.gen_btn.config(state=tk.DISABLED)
+        self.status_lbl.config(text="⏳ جارٍ التوليد...", fg="#f9e2af")
+        self.output_text.delete(1.0, tk.END)
+        self.output_text.insert(tk.END, "جارٍ توليد الكود، يرجى الانتظار...")
+
+        threading.Thread(target=self._fetch_code, args=(messages,), daemon=True).start()
+
+    def _fetch_code(self, messages):
+        reply = self.ai_client.send_message(messages)
+        self.win.after(0, lambda: self._show_result(reply))
+
+    def _show_result(self, reply: str):
+        self.output_text.delete(1.0, tk.END)
+        # Extract code block if present
+        code_match = re.search(r"```(?:python)?\n(.*?)```", reply, re.DOTALL)
+        if code_match:
+            self.output_text.insert(tk.END, code_match.group(1).strip())
+        else:
+            self.output_text.insert(tk.END, reply)
+        self.status_lbl.config(text="✅ تم التوليد", fg="#a6e3a1")
+        self.gen_btn.config(state=tk.NORMAL)
+
+    def _copy_code(self):
+        code = self.output_text.get(1.0, tk.END).strip()
+        self.win.clipboard_clear()
+        self.win.clipboard_append(code)
+        self.status_lbl.config(text="📋 تم النسخ!", fg="#89b4fa")
+
+    def _apply_code(self):
+        code = self.output_text.get(1.0, tk.END).strip()
+        if not code:
+            messagebox.showwarning("تنبيه", "لا يوجد كود لتطبيقه.", parent=self.win)
+            return
+        self.apply_code_fn(code)
+        self.status_lbl.config(text="✅ تم التطبيق!", fg="#a6e3a1")
+
 
 class SeleniumRecorder:
     def __init__(self):
@@ -90,10 +614,23 @@ class SeleniumRecorder:
                                   command=self.clear_actions)
         self.clear_btn.pack(side=tk.LEFT, padx=5)
         
-        self.save_btn = ttk.Button(recording_frame, text="💾 Save Code", 
+        self.save_btn = ttk.Button(recording_frame, text="💾 Save Code",
                                  command=self.save_code)
         self.save_btn.pack(side=tk.LEFT, padx=5)
-        
+
+        ttk.Separator(recording_frame, orient=tk.VERTICAL).pack(side=tk.LEFT, fill=tk.Y, padx=8, pady=2)
+
+        self.ai_chat_btn = ttk.Button(recording_frame, text="🤖 AI Chat",
+                                      command=self.open_ai_chat)
+        self.ai_chat_btn.pack(side=tk.LEFT, padx=2)
+
+        self.ai_editor_btn = ttk.Button(recording_frame, text="⚡ AI Code Editor",
+                                        command=self.open_ai_editor)
+        self.ai_editor_btn.pack(side=tk.LEFT, padx=2)
+
+        ttk.Button(recording_frame, text="⚙️ AI Settings",
+                   command=lambda: AIConfigDialog(self.root)).pack(side=tk.LEFT, padx=2)
+
         # Status
         self.status_var = tk.StringVar(value="Ready - Click 'Launch Browser' to start")
         self.status_label = ttk.Label(recording_frame, textvariable=self.status_var, 
@@ -907,6 +1444,20 @@ Note: Make sure you have ChromeDriver installed and in your PATH
         self.status_var.set(message)
         print(f"Status: {message}")  # Also print to console
     
+    def open_ai_chat(self):
+        """Open the AI chat window"""
+        AIChatWindow(self.root, self.generate_python_code)
+
+    def open_ai_editor(self):
+        """Open the AI code editor window"""
+        AICodeEditorWindow(self.root, self.generate_python_code, self.apply_ai_code)
+
+    def apply_ai_code(self, code: str):
+        """Replace the code display with AI-generated code"""
+        self.code_text.delete(1.0, tk.END)
+        self.code_text.insert(1.0, code)
+        self.update_status("✅ تم تطبيق الكود المُنشأ من الذكاء الاصطناعي")
+
     def run(self):
         """Start the GUI application"""
         self.root.protocol("WM_DELETE_WINDOW", self.on_closing)
